@@ -1,69 +1,276 @@
 #!/bin/bash
 
-# Script per la visualizzazione dello stato
-# dei repo git locali e remoti
+# Show the status of local and remote git repos
+# and build the list of repos to check (compose command)
 #
-# Elenco repo nel file gitrepos in formato
-# Nomerepo Pathrepo
+# The repos are listed in the ~/.gitmrepos file, one per line,
+# with the format: <reponame> <repopath>
 
 
 CONFIGREPOS=".gitmrepos"
 
-# Funzioni
+# Functions
 
-read_press() {
+# Styles for the repo header: colors only when writing to a terminal
+# (and NO_COLOR is not set), a rule as wide as the terminal
+setup_header() {
+    local WIDTH=80 CHAR="="
+
+    if [[ -t 1 ]]; then
+      WIDTH=$(tput cols 2>/dev/null) || WIDTH=80
+      [[ $WIDTH =~ ^[0-9]+$ ]] || WIDTH=80
+      if [[ -z ${NO_COLOR-} ]]; then
+        C_RULE=$'\e[36m'      # cyan
+        C_NAME=$'\e[1;36m'    # bold cyan
+        C_PATH=$'\e[2m'       # dim
+        C_RESET=$'\e[0m'
+        C_OK=$'\e[32m'       # green
+        C_WARN=$'\e[33m'     # yellow
+      fi
+    fi
+
+    ARROW=">"
+    TO="->"
+    if [[ $(locale charmap 2>/dev/null) == UTF-8 ]]; then
+      CHAR="━"
+      ARROW="▶"
+      TO="→"
+    fi
+    printf -v RULE '%*s' "$WIDTH" ''
+    RULE=${RULE// /$CHAR}
+}
+
+print_header() {
     echo ""
-    read -n 1 -s -r -p "Press any key to continue" < /dev/tty
-    echo ""
+    echo "${C_RULE}${RULE}${C_RESET}"
+    echo "${C_NAME} ${ARROW} $1${C_RESET}"
+    echo "${C_PATH}   $2${C_RESET}"
     echo ""
 }
 
 usage() {
-    echo "gitm.sh [options]"
+    echo "gitm <command>"
     echo ""
-    echo "options:"
-    echo "-ls | --localstatus : Check the status of the local git repo"
-    echo "-rs | --remotestatus : Check the status of the remote git repo"
+    echo "commands:"
+    echo "localstatus  | ls : Check the status of the local git repo (and of all its branches)"
+    echo "remotestatus | rs : Check the status of the remote git repos (all remotes)"
+    echo "compose <path>    : Add to ~/$CONFIGREPOS all the git repos found under <path>"
+    echo "help | -h | --help : Show this help"
     echo ""
 }
 
+# Show the status of the checked out branch, then every local branch
+# compared with its upstream (as of the last fetch, no network access)
+local_status() {
+    local RC=0 I W_BRANCH=0 W_UPSTREAM=0 HEAD BRANCH UPSTREAM TRACK STATE COLOR
+    local -a HEADS=() BRANCHES=() UPSTREAMS=() TRACKS=()
 
-# Parsing argomenti
+    git status || RC=1
+
+    # ":" cannot appear in branch names, so it is a safe separator
+    while IFS=':' read -r HEAD BRANCH UPSTREAM TRACK; do
+      HEADS+=("$HEAD"); BRANCHES+=("$BRANCH"); UPSTREAMS+=("$UPSTREAM"); TRACKS+=("$TRACK")
+      (( ${#BRANCH} > W_BRANCH )) && W_BRANCH=${#BRANCH}
+      (( ${#UPSTREAM} > W_UPSTREAM )) && W_UPSTREAM=${#UPSTREAM}
+    done < <(git for-each-ref --format='%(HEAD):%(refname:short):%(upstream:short):%(upstream:track,nobracket)' refs/heads)
+
+    echo ""
+    echo "Branches:"
+    if (( ${#BRANCHES[@]} == 0 )); then
+      echo "  (no branches yet)"
+      return $RC
+    fi
+
+    for I in "${!BRANCHES[@]}"; do
+      UPSTREAM=${UPSTREAMS[I]}
+      TRACK=${TRACKS[I]}
+      if [[ -z $UPSTREAM ]]; then
+        STATE="no upstream"; COLOR=$C_WARN
+      elif [[ $TRACK == gone ]]; then
+        STATE="upstream gone"; COLOR=$C_WARN
+      elif [[ -z $TRACK ]]; then
+        STATE="up to date"; COLOR=$C_OK
+      else
+        STATE=$TRACK; COLOR=$C_WARN
+      fi
+      [[ -z $UPSTREAM ]] && UPSTREAM="-"
+      printf '%s %-*s  %s %-*s  %s\n' "${HEADS[I]}" "$W_BRANCH" "${BRANCHES[I]}" \
+        "$TO" "$W_UPSTREAM" "$UPSTREAM" "${COLOR}${STATE}${C_RESET}"
+    done
+
+    return $RC
+}
+
+# Show every remote of the current repo (not only "origin")
+remote_status() {
+    local REMOTE RC=0 FIRST=1
+
+    if [[ -z $(git remote) ]]; then
+      echo "No remote configured."
+      return 0
+    fi
+
+    while read -r REMOTE; do
+      (( FIRST )) || echo " "
+      FIRST=0
+      git remote show "$REMOTE" || RC=1
+    done < <(git remote)
+
+    return $RC
+}
+
+# Resolve a directory to its absolute physical path
+abs_dir() {
+    (cd "$1" 2>/dev/null && pwd -P)
+}
+
+# Search git repos under a path and append them to the configuration file
+compose() {
+    local SEARCHPATH CONFIG=~/$CONFIGREPOS
+    local -A KNOWN=()
+    local NAME REPOPATH REPODIR GITENTRY ADDED=0 SKIPPED=0
+
+    if [[ -z $1 ]]; then
+      echo "Missing path for the compose command!" >&2
+      echo "" >&2
+      usage >&2
+      return 1
+    fi
+
+    SEARCHPATH=$(abs_dir "$1")
+    if [[ -z $SEARCHPATH ]]; then
+      echo "The path $1 does not exist or is not a directory!" >&2
+      return 1
+    fi
+
+    if [[ ! -f $CONFIG ]]; then
+      touch "$CONFIG" || return 1
+      echo "Created the configuration file $CONFIG"
+    fi
+
+    # Collect the paths already listed, commented ones included,
+    # so that a repo disabled with "#" is not added again
+    while read -r NAME REPOPATH || [[ -n $NAME ]]; do
+      REPOPATH=${REPOPATH%$'\r'}
+      if [[ $NAME == \#* && ${#NAME} -gt 1 ]]; then
+        # "#name path": the name is attached to "#"
+        :
+      elif [[ $NAME == "#" ]]; then
+        # "# name path": the name is the first word of REPOPATH
+        read -r NAME REPOPATH <<< "$REPOPATH"
+      fi
+      [[ -z $REPOPATH ]] && continue
+      KNOWN[$REPOPATH]=1
+      REPODIR=$(abs_dir "$REPOPATH")
+      [[ -n $REPODIR ]] && KNOWN[$REPODIR]=1
+    done < "$CONFIG"
+
+    # Make sure the file ends with a newline before appending
+    if [[ -s $CONFIG && -n $(tail -c 1 "$CONFIG") ]]; then
+      echo "" >> "$CONFIG"
+    fi
+
+    # A repo is a directory containing .git (a directory, or a file
+    # for submodules and worktrees); do not descend into .git itself
+    while IFS= read -r -d '' GITENTRY; do
+      REPODIR=${GITENTRY%/.git}
+      if [[ -n ${KNOWN[$REPODIR]} ]]; then
+        SKIPPED=$((SKIPPED + 1))
+        continue
+      fi
+      # The name ends at the first space, so spaces become "_";
+      # a leading "#" would turn the line into a comment, so it becomes "_" too
+      NAME=$(basename "$REPODIR")
+      NAME=${NAME// /_}
+      NAME=${NAME/#\#/_}
+      echo "$NAME $REPODIR" >> "$CONFIG" || return 1
+      echo "Added: $NAME $REPODIR"
+      KNOWN[$REPODIR]=1
+      ADDED=$((ADDED + 1))
+    done < <(find "$SEARCHPATH" -name .git -prune -print0 2>/dev/null | sort -z)
+
+    echo ""
+    echo "$ADDED repo(s) added, $SKIPPED already present in $CONFIG"
+}
+
+
+# Parse arguments
+# (the old --localstatus/-ls and --remotestatus/-rs forms are still accepted)
 
 case "$1" in
-    --localstatus | -ls) CMD="git status";;
-    --remotestatus | -rs) CMD="git remote show origin";;
-    * ) usage && exit 1;;
+    localstatus | ls | --localstatus | -ls) MODE=local; CMD=(local_status);;
+    remotestatus | rs | --remotestatus | -rs) MODE=remote; CMD=(remote_status);;
+    compose) compose "$2"; exit $?;;
+    help | -h | --help) usage; exit 0;;
+    "") usage >&2; exit 1;;
+    * ) echo "Unknown command: $1" >&2; echo "" >&2; usage >&2; exit 1;;
 esac
 
 
-# Verifica esistenza file di configurazione
+# Check that the configuration file exists
 
 if [ ! -f ~/$CONFIGREPOS ]; then
-  echo "The configuration file $CONFIGREPOS does not exist!"
-  echo ""
+  echo "The configuration file ~/$CONFIGREPOS does not exist!" >&2
+  echo "Create it by hand or with: gitm compose <path>" >&2
   exit 1
 fi
 
-#
+# Clear the screen (keeping the scrollback) only when writing to a terminal
+[[ -t 1 ]] && clear -x 2>/dev/null
 
-clear
+setup_header
+ERRORS=0
 
-while read LINE; do
+while read -r REPONAME REPOPATH || [[ -n $REPONAME ]]; do
 
-  # Ignore commented "#" lines
-  [[ $LINE = \#* ]] && continue
+  # Remove Windows (CRLF) line endings
+  REPONAME=${REPONAME%$'\r'}
+  REPOPATH=${REPOPATH%$'\r'}
 
-  REPONAME=$(echo $LINE | awk '{print $1}')
-  REPOPATH=$(echo $LINE | awk '{print $2}')
+  # Ignore empty and commented "#" lines
+  [[ -z $REPONAME || $REPONAME = \#* ]] && continue
 
-  pushd $REPOPATH > /dev/null
-  echo " "
-  echo "Repo $REPONAME -  $REPOPATH"
-  echo "----------"
-  echo " "
-  eval "$CMD"
-  popd > /dev/null
-  read_press
+  print_header "$REPONAME" "$REPOPATH"
+
+  if [[ -z $REPOPATH ]]; then
+    echo "No path specified for repo $REPONAME!" >&2
+    ERRORS=$((ERRORS + 1))
+  elif ! pushd "$REPOPATH" > /dev/null 2>&1; then
+    echo "The path $REPOPATH does not exist or is not accessible!" >&2
+    ERRORS=$((ERRORS + 1))
+  else
+    TOPLEVEL=$(git rev-parse --show-toplevel 2>/dev/null)
+    RUN=1
+
+    if [[ $(git rev-parse --is-bare-repository 2>/dev/null) == true ]]; then
+      # Bare repo: it has a remote but no working tree
+      if [[ $MODE == local ]]; then
+        echo "The path $REPOPATH is a bare repository: no working tree to check."
+        RUN=0
+      fi
+    elif [[ -z $TOPLEVEL ]]; then
+      echo "The path $REPOPATH is not inside a git repository!" >&2
+      ERRORS=$((ERRORS + 1))
+      RUN=0
+    elif [[ ! $TOPLEVEL -ef . ]]; then
+      # Subfolder of a repo: warn, then show the status of the enclosing repo
+      echo "Warning: $REPOPATH is not the root of a git repository." >&2
+      echo "Showing the repository at $TOPLEVEL" >&2
+      echo " "
+    fi
+
+    # stdin is the config file: keep commands from reading it
+    if (( RUN )) && ! "${CMD[@]}" < /dev/null; then
+      ERRORS=$((ERRORS + 1))
+    fi
+    popd > /dev/null
+  fi
 
 done < ~/$CONFIGREPOS
+
+if (( ERRORS > 0 )); then
+  echo "$ERRORS repo(s) with errors" >&2
+  exit 1
+fi
+
+exit 0
